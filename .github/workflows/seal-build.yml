@@ -1,0 +1,137 @@
+name: seal-build
+
+# golang.org/x/net has no GitHub Actions CI upstream (it is tested on Go's
+# LUCI builders via `go test ./...`). This workflow produces the module zip
+# exactly as proxy.golang.org serves it and runs the module's full test suite.
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Space-separated Go test names to run instead of the full suite"
+        required: false
+        default: ""
+
+env:
+  MODULE_PATH: golang.org/x/net
+  MODULE_VERSION: v0.45.0
+  GOTOOLCHAIN: local
+
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: src
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25.1"
+          cache-dependency-path: src/go.sum
+
+      - name: Package module zip
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/mkzip" "$RUNNER_TEMP/modtree" "$GITHUB_WORKSPACE/build_output"
+          cat > "$RUNNER_TEMP/mkzip/main.go" <<'EOF'
+          package main
+
+          import (
+          	"log"
+          	"os"
+
+          	"golang.org/x/mod/module"
+          	"golang.org/x/mod/zip"
+          )
+
+          func main() {
+          	m := module.Version{Path: os.Args[1], Version: os.Args[2]}
+          	f, err := os.Create(os.Args[4])
+          	if err != nil {
+          		log.Fatal(err)
+          	}
+          	defer f.Close()
+          	if err := zip.CreateFromDir(f, m, os.Args[3]); err != nil {
+          		log.Fatal(err)
+          	}
+          	log.Printf("created module zip: %s", os.Args[4])
+          }
+          EOF
+          cd "$RUNNER_TEMP/mkzip"
+          go mod init example.com/mkzip
+          go get golang.org/x/mod@v0.28.0
+          # Copy the module tree without this seal workflow (not part of the release).
+          cp -a "$GITHUB_WORKSPACE/src/." "$RUNNER_TEMP/modtree/"
+          rm -f "$RUNNER_TEMP/modtree/.github/workflows/seal-build.yml"
+          rmdir "$RUNNER_TEMP/modtree/.github/workflows" "$RUNNER_TEMP/modtree/.github"
+          go run . "$MODULE_PATH" "$MODULE_VERSION" "$RUNNER_TEMP/modtree" "$GITHUB_WORKSPACE/build_output/$MODULE_VERSION.zip"
+          unzip -l "$GITHUB_WORKSPACE/build_output/$MODULE_VERSION.zip" | tail -1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: module-zip
+          path: build_output/*.zip
+          if-no-files-found: error
+
+      - name: Build
+        working-directory: src
+        run: |
+          go version
+          go build ./...
+
+      - name: Prepare network test environment
+        run: |
+          set -euxo pipefail
+          # Unprivileged ICMP sockets, and a non-::1 IPv6 address on loopback
+          # (nettest.RoutedInterface("ip6", ...|FlagLoopback) ignores ::1): the
+          # icmp/ipv6 suites skip themselves without these.
+          sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
+          sudo ip -6 addr add fd00:5ea1::1/128 dev lo
+          ip addr show lo
+          # Raw-socket tests need CAP_NET_RAW/CAP_NET_ADMIN; grant them to each
+          # test binary (run via go test -exec) instead of running tests as root.
+          cat > "$RUNNER_TEMP/netcap-exec" <<'EOF'
+          #!/bin/bash
+          set -e
+          sudo setcap cap_net_raw,cap_net_admin+ep "$1"
+          exec "$@"
+          EOF
+          chmod +x "$RUNNER_TEMP/netcap-exec"
+
+      - name: Test
+        id: test
+        working-directory: src
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+          GOFLAGS: -exec=${{ runner.temp }}/netcap-exec
+          GOTMPDIR: ${{ runner.temp }}
+        run: |
+          set -o pipefail
+          if [ -n "$TEST_FILTER" ]; then
+            go test -count=1 -v -run "^($(echo "$TEST_FILTER" | tr ' ' '|'))$" ./... 2>&1 | tee "$RUNNER_TEMP/scoped.log"
+            for t in $TEST_FILTER; do
+              grep -qE "^=== RUN[[:space:]]+${t}(/|$)" "$RUNNER_TEMP/scoped.log" || { echo "selected test $t did not run"; exit 1; }
+            done
+          else
+            go test -count=1 -v ./... 2>&1 | tee "$RUNNER_TEMP/full.log"
+          fi
+
+      - name: Test summary
+        if: always() && steps.test.outcome != 'skipped'
+        run: |
+          if [ -f "$RUNNER_TEMP/full.log" ]; then LOG="$RUNNER_TEMP/full.log"; else LOG="$RUNNER_TEMP/scoped.log"; fi
+          echo "=== Skipped tests (name: reason) ==="
+          echo "(note: in icmp/ipv4/ipv6, 'not supported on linux/amd64' is the tests' message when nettest.SupportsRawSocket() is false; on Linux that probe, socket(AF_INET|AF_INET6, SOCK_RAW, 0), always fails with EPROTONOSUPPORT even with CAP_NET_RAW, which this job grants)"
+          echo "(note: 'not available on linux'/'no available interface' in multicast tests: the loopback interface carries no MULTICAST flag on Linux by default)"
+          # go test -v prints a test's t.Skip message under its "=== RUN" line,
+          # before the "--- SKIP" result line: remember the last message per test.
+          awk '
+            /^=== (RUN|CONT|NAME|PAUSE) / { cur = $3; next }
+            /^[ \t]+[^ \t]+\.go:[0-9]+: / { if (cur != "") { m = $0; sub(/^[ \t]+/, "", m); msg[cur] = m }; next }
+            /^[ \t]*--- SKIP: / { n = $3; print n ": " ((n in msg) ? msg[n] : "(no reason logged)") }
+          ' "$LOG" | head -400
+          echo "=== Failed tests ==="
+          grep -E '^\s*--- FAIL' "$LOG" || echo "none"
+          echo "TEST SUMMARY: $(grep -cE '^--- PASS' "$LOG") top-level passed ($(grep -cE '^\s*--- PASS' "$LOG") incl. subtests), $(grep -cE '^\s*--- FAIL' "$LOG") failed, $(grep -cE '^\s*--- SKIP' "$LOG") skipped"
